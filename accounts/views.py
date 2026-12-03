@@ -44,7 +44,7 @@ from .models import User, EmailToken
 from .serializers import EmailVerificationSerializer, UserPublicSerializer, UserSerializer, UserCreateSerializer, LoginSerializer
 from .selectors import users_visible_to
 
-from .services import UnkownEmailDomain
+from .services import UnkownEmailDomain, register_user, verify_email_token, EmailVerificationError
 
 
 class UserListView(generics.ListAPIView):
@@ -125,6 +125,13 @@ class UserUpdateView(generics.UpdateAPIView):
 
 
 class SignupView(generics.CreateAPIView):
+    """
+    POST /api/accounts/signup/
+
+    Allows the requesting user to sign up.
+    UserCreateSerializer is used to create the user.
+
+    """
     serializer_class = UserCreateSerializer
     permission_classes = [AllowAny]
 
@@ -132,15 +139,32 @@ class SignupView(generics.CreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            user, _raw_token = register_user(**serializer.validated_data)
+            user, raw_token = register_user(**serializer.validated_data)
         except UnkownEmailDomain as exc:
             return Response({"email": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
 
         #Trigger verification email here using _raw_token
+        try:
+            register_user.trigger_verification_email(user, raw_token)
+        except Exception as e:
+            print(f"trigger_verification_email failed: {str(e)}")
+
+        try:
+            verify_email_token(user, raw_token)
+        except Exception as e:
+            print(f"verify_email_token failed: {str(e)}")
+
         return Response(UserPublicSerializer(user).data, status=status.HTTP_201_CREATED)
 
 
 class LoginView(generics.GenericAPIView):
+    """
+    POST /api/accounts/login/
+
+    Allows the requesting user to log in.
+    LoginSerializer is used to log in the user.
+
+    """
     serializer_class = LoginSerializer
     permission_classes = [AllowAny]
 

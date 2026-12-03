@@ -28,7 +28,16 @@ overrides the user_can_authenticate gate.
 """
 
 from django.contrib.auth.backends import ModelBackend
+from django.contrib.auth import get_user_model
+from django.conf import settings
 
+UserModel = get_user_model()
+
+def _auth_db():
+  """
+  Context manager to ensure authenticate() always uses the primary DB.
+  """
+  return "ops" if "ops" in settings.DATABASES else None
 
 class AccountStatusBackend(ModelBackend):
     """
@@ -48,9 +57,34 @@ class AccountStatusBackend(ModelBackend):
     comparison step.
     """
 
+    def authenticate(self, request, username=None, password=None, **kwargs):
+        email = username if username is not None else kwargs.get(UserModel.USERNAME_FIELD)
+        if email is None or password is None:
+            return None
+        try:
+            user = UserModel._default_manager.using(_auth_db()).get_by_natural_key(email)
+        except UserModel.DoesNotExist:
+            # Run the default hasher once to reduce timing differences.
+            UserModel().set_password(password)
+            return None
+
+        if user.check_password(password) and self.user_can_authenticate(user):
+            return user
+        return None
+
+      
+    def get_user(self, user_id):
+      """Get user by primary key"""
+      try:
+        user = UserModel._default_manager.using(_auth_db()).get(pk=user_id)
+      except UserModel.DoesNotExist:
+        return None
+      return user if self.user_can_authenticate(user) else None
+
     def user_can_authenticate(self, user):
         """
-        Return True only for users who are active in every sense CampusHub requires.
+        Return True
+         only for users who are active in every sense CampusHub requires.
 
         Called by Django's authenticate() after finding the User row but before
         verifying the password.  Returning False here causes authenticate() to
