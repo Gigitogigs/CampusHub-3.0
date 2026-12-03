@@ -51,6 +51,11 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
+```linux/ git bash
+python -m venv .venv
+.venv/Scripts/activate
+pip install -r requirements.txt
+```
 
 ### 2. Configure environment variables
 
@@ -76,7 +81,7 @@ python manage.py makemigrations --check --dry-run
 
 ### 4. Run the development server
 
-```powershell
+```powershell/git bash/linux
 python manage.py runserver
 ```
 
@@ -86,7 +91,7 @@ python manage.py runserver
 
 All tests run against PostgreSQL (no SQLite fallback is configured):
 
-```powershell
+```powershell/git bash/linux
 # Run the full test suite
 python manage.py test
 

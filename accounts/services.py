@@ -13,12 +13,16 @@ class UnkownEmailDomain(ValueError):
     """Raised when no active university claims the user's email domain """
     
 @transaction.atomic()
-def register_user(*, email:str, full_name: str, password: str) -> tuple[User, str]:
+def register_user(*, email:str, full_name: str, password: str) -> User:
     """ 
-    Register's user and generates a verification token that is hashed.
+    Takes requesting user's information(email, full_name and password) and builds the user object.
+    Checks email domain and verifies that the university is active.
+    Input:
+        email
+        full_name
+        password
     Returns:
-        raw_token - Used for email and account verification by `verify_email_token`
-        user - Used for to register the user after verification succeeds. 
+        User
     """
     normalized_email = User.objects.normalize_email(email).strip().lower()
     domain_part = normalized_email.rsplit("@", 1)[-1]
@@ -40,7 +44,16 @@ def register_user(*, email:str, full_name: str, password: str) -> tuple[User, st
         university=email_domain.university,
         status=User.Status.PENDING,
     )
+    return user
 
+@transaction.atomic()
+def generate_email_token(user):
+    """ 
+    Generates raw toke to be used during email verification
+    returns:
+        raw_token - Passed to send_verification_email to be sent to requesting user's email.
+                  - Used by verify_email_token to verify the token.
+    """
     raw_token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     EmailToken.objects.create(
@@ -50,7 +63,16 @@ def register_user(*, email:str, full_name: str, password: str) -> tuple[User, st
         token_hash=token_hash,
         expires_at=timezone.now() + timedelta(hours=24),
     )
-    return user, raw_token 
+    return raw_token
+
+
+def send_verification_email(user, raw_token):
+    send_mail(
+        "EMAIL VERIFICATION",
+        f"Welcome {user.full_name}. We are happy to have you on our platform Thank you for choosing to join our platform. \n To complete your registration and get started, please verify your email address by clicking on the link below: \n \n {raw_token}. \n",
+        "ngigemwaniki2004@gmail.com",
+        [user.email],     
+    )
 
 
 class EmailVerificationError(ValueError):

@@ -33,7 +33,7 @@ These views are mounted via accounts/urls.py at `/api/accounts/users/...`.
 They are currently intentionally unmounted in production until the full
 registration and role-grant service layer is in place.
 """
-
+from django.db import transaction
 from rest_framework import generics
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
@@ -44,7 +44,8 @@ from .models import User, EmailToken
 from .serializers import EmailVerificationSerializer, UserPublicSerializer, UserSerializer, UserCreateSerializer, LoginSerializer
 from .selectors import users_visible_to
 
-from .services import UnkownEmailDomain, register_user, verify_email_token, EmailVerificationError
+from .services import UnkownEmailDomain, register_user, verify_email_token, EmailVerificationError, \
+    generate_email_token, send_verification_email
 
 
 class UserListView(generics.ListAPIView):
@@ -135,24 +136,25 @@ class SignupView(generics.CreateAPIView):
     serializer_class = UserCreateSerializer
     permission_classes = [AllowAny]
 
+    @transaction.atomic()
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        try:
-            user, raw_token = register_user(**serializer.validated_data)
-        except UnkownEmailDomain as exc:
-            return Response({"email": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
-
-        #Trigger verification email here using _raw_token
-        try:
-            register_user.trigger_verification_email(user, raw_token)
-        except Exception as e:
-            print(f"trigger_verification_email failed: {str(e)}")
 
         try:
-            verify_email_token(user, raw_token)
-        except Exception as e:
-            print(f"verify_email_token failed: {str(e)}")
+            user = register_user(**serializer.validated_data)
+        except UnkownEmailDomain as e:
+            return Response({"email": [str(e)]}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_token = generate_email_token(user)
+
+        def _send_email():
+            try:
+                send_verification_email(user, raw_token)
+            except Exception:
+                Response("Failed to send verification email for user %s", user.pk) #should be logged.
+
+        transaction.on_commit(_send_email)
 
         return Response(UserPublicSerializer(user).data, status=status.HTTP_201_CREATED)
 
@@ -188,6 +190,10 @@ class LoginView(generics.GenericAPIView):
 
 
 class LogoutView(generics.GenericAPIView):
+    """
+    POST /api/accounts/logout/
+    Allows the requesting user to log out.
+    """
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
@@ -200,5 +206,8 @@ class EmailVerificationView(generics.GenericAPIView):
 
     def post(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
-
-    
+        serializer.is_valid(raise_exception=True)
+        try:
+            verify_email_token(**serializer.validated_data)
+        except EmailVerificationError as exc:
+            return Response({"email": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)    
