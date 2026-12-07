@@ -15,7 +15,7 @@ CampusHub is a **multi-tenant** platform where each `University` is an isolated 
    - **Permission & selector layer** (verifies role grants and filters querysets by tenant or `ops` database alias).
    - **ORM manager layer** (`TenantScopedManager` refuses to run unscoped queries when no tenant is active).
 
-> **Note on Row-Level Security (RLS):** `TenantMiddleware` already sets PostgreSQL's `app.university_id` setting per transaction, and `TenantScopedManager` is ready for domain models. However, database-level RLS policies are **not yet enabled** in migrations and remain a separate release gate (see `docs/implementation plan.md` §9). Today, isolation relies on middleware, selectors, managers, and permissions working together.
+> **Note on Row-Level Security (RLS):** `TenantMiddleware` sets PostgreSQL's `app.university_id` per transaction (`SET LOCAL`), and migration `accounts.0009_add_rls_tenant_isolation` now enables database-level RLS on `accounts_user` and `accounts_email_token` (`ENABLE` + `FORCE`, plus one `tenant_isolation` policy comparing `university_id` against `current_setting('app.university_id', true)`; an unset variable evaluates to `NULL`, which matches no row). The policy is created `TO campus_app`, so it only affects connections made with that role — `postgres` is a superuser and bypasses it. `accounts_role_assignment` does not have RLS yet. The SQL helpers live in `core/rls.py`.
 
 ---
 
@@ -25,11 +25,11 @@ CampusHub is a **multi-tenant** platform where each `University` is an isolated 
 |---|---|---|
 | **Django 6.1.3** | `django.contrib.auth`, `sessions`, `db` | Core web framework, ORM, migration history, session management, and `AbstractUser` extension (`accounts.User`). |
 | **Django REST Framework 3.18.3** | `rest_framework` | API layer (`generics` views, serializers, `SessionAuthentication`, `BasePermission` classes). |
-| **PostgreSQL 18** | `psycopg` 3.3.9 | The **only** supported database (`config/settings.py` rejects non-PostgreSQL `DATABASE_URL`s). Supports `set_config('app.university_id', ..., true)` for transaction-scoped tenant context and an optional `ops` database alias (`OPS_DATABASE_URL`) for platform-wide queries. |
+| **PostgreSQL 18** | `psycopg` 3.3.9 | The **only** supported database (`config/settings.py` rejects non-PostgreSQL `DATABASE_URL`s). Supports `set_config('app.university_id', ..., true)` for transaction-scoped tenant context. The `ops` database alias (`OPS_DATABASE_URL`) is **required for authentication**, not optional. |
 | **Argon2** | `argon2-cffi` | Primary password hasher configured in `PASSWORD_HASHERS` (`Argon2PasswordHasher`). |
 | **Python `contextvars`** | `core/tenancy.py` | Stores `_current_university_id` safely per request/async context without thread-local leakage. |
 | **UUIDv7** | `uuid6` | Time-ordered UUID primary keys (`default=uuid6.uuid7`) across `User`, `University`, `EmailDomain`, `RoleAssignment`, and `EmailToken`. |
-| **`dj-database-url` & `python-dotenv`** | `config/settings.py` | Loads `.env` and parses `DATABASE_URL` and optional `OPS_DATABASE_URL`. |
+| **`dj-database-url` & `python-dotenv`** | `config/settings.py` | Loads `.env` and parses `DATABASE_URL` and `OPS_DATABASE_URL` (both required). |
 | **`django-cors-headers`** | `corsheaders.middleware.CorsMiddleware` | Handles Cross-Origin Resource Sharing for the web client (`CORS_ALLOWED_ORIGINS`). |
 
 ---
@@ -118,6 +118,46 @@ Pending, suspended, or soft-deleted users are rejected at login.
 
 #### DRF Authentication (`config/settings.py`)
 `REST_FRAMEWORK` uses `SessionAuthentication` **only** (token auth is not enabled) and sets `DEFAULT_PERMISSION_CLASSES` to `['rest_framework.permissions.IsAuthenticated']`. Endpoints that allow anonymous access (such as `UniversityDetailView`) must explicitly override `permission_classes = [AllowAny]`.
+
+---
+
+#### Authentication Endpoints (`accounts/urls.py`, `accounts/views.py`)
+
+All four endpoints are mounted under `/api/accounts/auth/` (`config/urls.py` includes `accounts.urls` at `api/accounts/`).
+
+| Method | Path | Permission | Purpose |
+|---|---|---|---|
+| `POST` | `/api/accounts/auth/sign_up/` | `AllowAny` | Register and email a verification token |
+| `POST` | `/api/accounts/auth/verify_email/` | `AllowAny` | Consume the token and activate the account |
+| `POST` | `/api/accounts/auth/login/` | `AllowAny` | Authenticate and open a session |
+| `POST` | `/api/accounts/auth/logout/` | `IsAuthenticated` | Close the session |
+
+**Sign up** — `{"email": "...", "full_name": "...", "password": "..."}`
+
+- The tenant is resolved from the email domain through `EmailDomain`. A domain that no active university claims returns `400 {"email": [...]}`.
+- Supplying a `university` key is rejected with `400 {"university": [...]}`, so a caller cannot choose their tenant.
+- `password` is validated against `AUTH_PASSWORD_VALIDATORS` before the user row is created.
+- Returns `201` with `UserPublicSerializer` (`id`, `full_name`, `university_name`). The new account is `status="pending"` and cannot log in yet.
+- `generate_email_token()` creates a 32-byte URL-safe token, stores only its SHA-256 digest in `accounts_email_token.token_hash`, and the raw value is emailed from a `transaction.on_commit` hook after the row is committed.
+
+**Verify email** — `{"token": "<raw token>"}`
+
+- `verify_email_token(raw_token=...)` hashes the raw token and matches `token_hash`, so the digest never travels over the wire.
+- A `pending` account becomes `active` and `email_verified_at` is stamped (which also increments `auth_version`). An already-active account is idempotent: the token is consumed and the user returned.
+- Rejections raise `EmailVerificationError` and are rendered as `400 {"token": [...]}` for unknown, already-used, expired, or wrong-tenant tokens.
+
+**Login** — `{"email": "...", "password": "..."}`
+
+- Delegates to `authenticate()`, served by `AccountStatusBackend`. Identity lookup always runs on the `ops` alias.
+- Success returns `200` with `UserSerializer` and sets `sessionid` and `csrftoken` cookies.
+- Failure returns `401 {"detail": "Invalid credentials or account is not active"}` — the same body for a wrong password, an unknown email, and a non-active account, so the endpoint does not leak account existence.
+
+**Logout** — no body
+
+- Returns `204` and flushes the session; subsequent requests from the same client receive `403`.
+- DRF is configured with `SessionAuthentication` only, so **every authenticated `POST` must send `X-CSRFToken`** using the value of the `csrftoken` cookie. Omitting it returns `403 {"detail": "CSRF Failed: CSRF token missing."}`.
+
+> **Known issues at commit `c2d9db7`:** `verify_email` cannot succeed yet. `EmailVerificationSerializer` still declares `university` as a required field, and its `validate()` compares `token.university` (a `University` instance) with `token.university_id` (a UUID), which is never equal — so every valid token returns `400 {"non_field_errors": ["Token not found."]}`. An unknown token raises `EmailToken.DoesNotExist` outside the `try` block and returns `500`. Sending the raw token without `university` avoids the comparison but is rejected as missing a required field.
 
 ---
 
@@ -279,7 +319,7 @@ sequenceDiagram
 ```
 
 - Notice that `TenantMiddleware` **does not** enter `tenant_scope` for platform admins because `University` is a global registry table and platform admins have `university_id=None`.
-- On `GET /api/accounts/users/`, `users_visible_to(actor)` routes the query through `.using("ops")`. If `OPS_DATABASE_URL` is not configured, that query fails explicitly rather than leaking `default` connection rows.
+- On `GET /api/accounts/users/`, `users_visible_to(actor)` routes the query through `.using("ops")`. The `ops` alias is required — `accounts/backends.py` raises `ImproperlyConfigured` without it — so this query cannot silently fall back to the `default` connection.
 
 ---
 

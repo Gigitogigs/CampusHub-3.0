@@ -69,7 +69,7 @@ DJANGO_DEBUG=True
 ```
 
 - `DATABASE_URL` **must** be a valid PostgreSQL connection string (`config/settings.py` fails fast if it is missing or non-PostgreSQL).
-- `OPS_DATABASE_URL` is optional in development and configures the `ops` database alias used by platform-admin user selectors (`accounts/selectors.py`).
+- `OPS_DATABASE_URL` is **required for authentication**. `accounts/backends.py` resolves every identity lookup (login, session load) through the `ops` alias and raises `ImproperlyConfigured` when the alias is missing. Point it at the same database as `DATABASE_URL`, using a role permitted to read identity rows without tenant scoping.
 
 ### 3. Apply migrations and run checks
 
@@ -78,6 +78,18 @@ python manage.py migrate
 python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
+
+> **RLS prerequisite:** migration `accounts.0009_add_rls_tenant_isolation` creates its policies `TO campus_app`, so the PostgreSQL role `campus_app` must exist before `migrate` runs. Create it once per cluster:
+>
+> ```sql
+> CREATE ROLE campus_app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '...';
+> GRANT CONNECT ON DATABASE campushub TO campus_app;
+> GRANT USAGE ON SCHEMA public TO campus_app;
+> GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO campus_app;
+> GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO campus_app;
+> ```
+>
+> Row-level security only applies to connections made as `campus_app`; a superuser (`postgres`) bypasses every policy. See `core/rls.py`.
 
 ### 4. Run the development server
 
@@ -113,3 +125,8 @@ Defined in `config/urls.py`:
   - `PATCH /api/v1/universities/<uuid:pk>/` — Update university (platform admin or scoped university admin)
   - `POST /api/v1/universities/<uuid:pk>/archive/` — Soft-archive university (platform admin)
 - `api/accounts/` — Account routes and legacy university list compatibility alias (`accounts/urls.py`)
+  - `POST /api/accounts/auth/sign_up/` — Register; resolves the tenant from the email domain (`AllowAny`)
+  - `POST /api/accounts/auth/verify_email/` — Consume a verification token and activate the account (`AllowAny`)
+  - `POST /api/accounts/auth/login/` — Authenticate and open a session (`AllowAny`)
+  - `POST /api/accounts/auth/logout/` — Close the session (`IsAuthenticated`; requires `X-CSRFToken`)
+  - `GET /api/accounts/users/me/` — The caller's own public profile (`IsAuthenticated`)
