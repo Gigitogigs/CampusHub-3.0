@@ -3,6 +3,8 @@ import hashlib
 
 import secrets
 from datetime import timedelta
+
+from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
 from universities.models import EmailDomain, University
@@ -80,39 +82,56 @@ class EmailVerificationError(ValueError):
 
 #wrap in tenant_scope(user.university_id) since RLS is on for accounts_user table.
 @transaction.atomic()
-def verify_email_token(raw_token: str) -> User:
-    """ 
-    Checks whether the requested verification token exists in the database for the user.
-    If the token is valid and not expired it is consumed and updates the user's consumes_at, email_verified_at and User.Status.
-    If the token does not exist or is expired it return an EmaiVerificaionError
-    If the user status is active the token's consume_at is set to now.
+def verify_email_token(*, raw_token: str) -> User:
+    """Consume a verify_email token and activate the account it belongs to.
+
+    The caller passes the RAW token exactly as it was emailed.  It is hashed
+    here before lookup because only the SHA-256 digest is ever stored.
+
+    Behaviour
+    ---------
+    * unknown token            -> EmailVerificationError
+    * already-consumed token   -> EmailVerificationError
+    * expired token            -> EmailVerificationError
+    * account already active   -> token consumed, user returned (idempotent)
+    * account pending          -> token consumed, status becomes active
+    * any other status         -> EmailVerificationError
+
+    Raises
+    ------
+    EmailVerificationError
+        When the token is unusable or the account cannot be activated.
     """
     digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    token = (EmailToken.objects.select_for_update().filter(token_hash=digest, purpose=EmailToken.Purpose.VERIFY_EMAIL).first())
     now = timezone.now()
 
+    token = (EmailToken.objects.select_for_update().filter(token_hash=digest, purpose=EmailToken.Purpose.VERIFY_EMAIL).first())
     if token is None:
         raise EmailVerificationError("The provided email verification token is invalid.")
     if token.consumed_at is not None:
         raise EmailVerificationError("The provided email verification token has been used.")
-    if token.expires_at < now:
+    if token.expires_at <= now:
         raise EmailVerificationError("The provided email verification token has expired.")
 
     user = User.objects.select_for_update().get(pk=token.user_id)
+
+    # Already verified: burn the token so it cannot be replayed, then stop.
     if user.status == User.Status.ACTIVE:
-        token.consumed_at = now; token.save(update_fields=["consumed_at"])
-    return user
+        token.consumed_at = now
+        token.save(update_fields=["consumed_at"])
+        return user
+
     if user.status != User.Status.PENDING:
-        raise EmailVerificationError("User status not pending")
-    if user.university is None:
-        raise EmailVerificationError("User has no university")
+        raise EmailVerificationError("This account cannot be verified in its current state.")
+    if user.university_id is None:
+        raise EmailVerificationError("This account has no university assigned.")
+    if token.university_id and token.university_id != user.university_id:
+        raise EmailVerificationError("Token and account belong to different universities.")
 
-    
-        token.consumed_at = now; token.save(update_fields=["consumed_at"])
-        user.status = User.Status.ACTIVE
-        user.email_verified_at = now
+    token.consumed_at = now
+    token.save(update_fields=["consumed_at"])
 
-        if user.university != token.university:
-            raise EmailVerificationError("Token university does not match user university")
-        else:
-            user.save(update_fields=["status", "email_verified_at"])
+    user.status = User.Status.ACTIVE
+    user.email_verified_at = now
+    user.save(update_fields=["status", "email_verified_at"])
+    return user

@@ -30,7 +30,7 @@ overrides the user_can_authenticate gate.
 from django.contrib.auth.backends import ModelBackend
 from django.contrib.auth import get_user_model
 from django.conf import settings
-
+from django.core.exceptions import ImproperlyConfigured
 
 
 def _auth_db():
@@ -65,11 +65,6 @@ class AccountStatusBackend(ModelBackend):
         email = email.strip().lower()        
         try:
             user = UserModel._default_manager.db_manager(_auth_db()).get_by_natural_key(email)
-            print("AUTH DB:", _auth_db())
-            print("USER FOUND:", user.email)
-            print("STATUS:", user.status)
-            print("PASSWORD MATCH:", user.check_password(password))
-            print("CAN AUTHENTICATE:", self.user_can_authenticate(user))
         except UserModel.DoesNotExist:
             # Run the default hasher once to reduce timing differences.
             UserModel().set_password(password)

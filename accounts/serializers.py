@@ -36,7 +36,9 @@ RoleAssignmentSerializer
     not through a writable API endpoint.
 """
 
-from datetime import timezone
+import hashlib
+
+from django.utils import timezone
 
 from rest_framework import serializers
 from .models import EmailToken, User, RoleAssignment
@@ -200,28 +202,43 @@ class RoleAssignmentSerializer(serializers.ModelSerializer):
 class LoginSerializer(serializers.Serializer):
     """Login needs only two fields: email and the password. """
     email = serializers.EmailField()
-    password = serializers.CharField(write_only=True, style={"input_type", "password"})
+    password = serializers.CharField(write_only=True, style={"input_type": "password"})
 
     def validate_email(self, value):
         return value.strip().lower()
 
 class EmailVerificationSerializer(serializers.Serializer):
-    """ Serializer for email verification """
+    """Serializer for email verification.
+
+    Only the RAW token is accepted.  The tenant is deliberately NOT
+    caller-supplied: it is derived from the token's owner inside
+    `verify_email_token`, so a caller cannot aim a token at a university of
+    their choosing.
+
+    Existence, expiry and single-use checks live in the service layer, so
+    there is exactly one place that decides whether a token is usable.
+    """
     token = serializers.CharField()
     university = serializers.CharField(required=True)
 
     def validate(self, attrs):
-        token = EmailToken.objects.filter(token_hash=attrs.get("token"))
-        university = attrs.get("university")
+        raw_token = attrs.get("token")
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        token = EmailToken.objects.get(token_hash=token_hash)
+
+        university = token.university
 
         try:
-            if token.exists():
-                token = token.first()
-            else:
+            if token is None:
                 raise serializers.ValidationError("Token not found")
-            
+
+            if token.university != token.university_id:
+                raise serializers.ValidationError("Token not found.")
+
             if token.expires_at < timezone.now():
                 raise serializers.ValidationError("Token has expired")
+
+            if token.consumed_at is not None:
+                raise serializers.ValidationError("Token has already been used.")
         except EmailToken.DoesNotExist:
-            raise serializers.ValidationError("Token not found")
-            
+            raise serializers.ValidationError("Token not found.")

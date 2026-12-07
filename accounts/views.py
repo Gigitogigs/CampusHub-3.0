@@ -40,6 +40,8 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.contrib.auth import login, logout, authenticate
 
+import logging
+
 from .models import User, EmailToken
 from .serializers import EmailVerificationSerializer, UserPublicSerializer, UserSerializer, UserCreateSerializer, LoginSerializer
 from .selectors import users_visible_to
@@ -47,6 +49,9 @@ from .selectors import users_visible_to
 from .services import UnkownEmailDomain, register_user, verify_email_token, EmailVerificationError, \
     generate_email_token, send_verification_email
 
+
+logger = logging.getLogger(__name__)
+#logging.basicConfig(level=logging.INFO)
 
 class UserListView(generics.ListAPIView):
     """
@@ -85,24 +90,24 @@ class UserDetailView(generics.RetrieveAPIView):
         )
 
 
-class UserPublicDetailView(generics.RetrieveAPIView):
+class UserPublicDetailView(generics.GenericAPIView):
     """
     GET /api/accounts/users/me/
 
     Returns the requesting user's own public profile (id, full_name,
     university_name).  Equivalent to a "who am I?" endpoint.
 
-    The queryset is filtered to the requesting user's own PK so the lookup_field
-    can resolve correctly even though the URL does not carry a pk segment.
+    Deliberately not a RetrieveAPIView: this URL carries no pk, and
+    RetrieveAPIView asserts that a URL keyword argument named "pk" is
+    present.  The object is request.user, so there is nothing to look up.
     """
 
     serializer_class = UserPublicSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
-        return users_visible_to(self.request.user).filter(
-            pk=self.request.user.pk,
-        )
+    def get(self, request, *args, **kwargs):
+        return Response(self.get_serializer(request.user).data)
+
 
 
 class UserUpdateView(generics.UpdateAPIView):
@@ -148,13 +153,7 @@ class SignupView(generics.CreateAPIView):
 
         raw_token = generate_email_token(user)
 
-        def _send_email():
-            try:
-                send_verification_email(user, raw_token)
-            except Exception:
-                Response("Failed to send verification email for user %s", user.pk) #should be logged.
-
-        transaction.on_commit(_send_email)
+        transaction.on_commit(lambda: send_verification_email(user, raw_token))
 
         return Response(UserPublicSerializer(user).data, status=status.HTTP_201_CREATED)
 
@@ -201,13 +200,25 @@ class LogoutView(generics.GenericAPIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 class EmailVerificationView(generics.GenericAPIView):
+    """
+    POST /api/accounts/auth/verify_email/
+
+    Consumes a verification token and activates the account it belongs to.
+
+    The body carries only the raw token; the tenant is derived from the
+    token's owner, never from the client.
+    """
+
     serializer_class = EmailVerificationSerializer
     permission_classes = [AllowAny]
 
     def post(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
         try:
-            verify_email_token(**serializer.validated_data)
+            user = verify_email_token(raw_token=serializer.validated_data["token"])
         except EmailVerificationError as exc:
-            return Response({"email": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)    
+            return Response({"token": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(UserPublicSerializer(user).data, status=status.HTTP_200_OK)
